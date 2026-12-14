@@ -93,6 +93,12 @@ SETTINGS_FILE = DATA_DIR / "settings.json"
 TOKEN_FILE = DATA_DIR / "claude_token.txt"
 CONTROL_PORT = 47811                 # local only (127.0.0.1)
 BRIDGE_FILE = Path(__file__).resolve().with_name("speakerdeck_mcp.py")
+# File "mailbox" next to the app: an alternative way for Claude to send commands
+# (request-*.json in, response-*.json out), used when the MCP bridge is not available.
+MAILBOX = Path(__file__).resolve().parent / "SpeakerDeck-Claude"
+APP_FILE = Path(__file__).resolve()
+RESTART_FILE = DATA_DIR / "restart.json"   # speakers to reconnect after an automatic restart
+APP_VERSION = "2026.12.14"
 
 
 # ================================================================ bifrost RPC
@@ -180,6 +186,37 @@ def parse_repeated(buf: bytes, field: int) -> list:
         if num == field:
             out.append(val)
     return out
+
+
+def split_fields(buf: bytes):
+    """Raw protobuf -> [(field, wire, raw_bytes_of_whole_entry)] keeping the exact bytes."""
+    out, i = [], 0
+    while i < len(buf):
+        start = i
+        key, i = read_varint(buf, i)
+        num, wire = key >> 3, key & 7
+        if wire == 0:
+            _, i = read_varint(buf, i)
+        elif wire == 5:
+            i += 4
+        elif wire == 1:
+            i += 8
+        elif wire == 2:
+            ln, i = read_varint(buf, i)
+            i += ln
+        else:
+            raise ValueError(f"unsupported wire type {wire}")
+        out.append((num, wire, bytes(buf[start:i])))
+    return out
+
+
+def with_bool_field(buf: bytes, field: int, value: bool) -> bytes:
+    """Return buf with only `field` changed (proto3: false = field left out)."""
+    entries = [e for e in split_fields(buf) if e[0] != field]
+    if value:
+        entries.append((field, 0, varint(field << 3) + b"\x01"))
+    entries.sort(key=lambda e: e[0])
+    return b"".join(e[2] for e in entries)
 
 
 def encode_request(service: str, method: str, payload: bytes, call_id: int) -> bytes:
@@ -579,29 +616,35 @@ class Speaker:
         return None
 
     async def read_skaa_pro(self):
-        iface = await self.skaa_interface()
-        if iface is None:
-            self.emit("skaa_pro_error", getattr(self, "_if_error", "no SKAA interface"))
-            return None
-        st, data = await self.rpc_any("GetTeamUpParams", b"\x08" + varint(iface),
-                                      service="TeamUpService")
+        # Like the official app: no interface number (the Mix doesn't know ListTeamUpInterfaces).
+        st, data = await self.rpc_any("GetTeamUpParams", b"", service="TeamUpService")
         if st != 0:
-            self.emit("skaa_pro_error", "reading the setting: " + self._why(st))
-            return None
+            iface = await self.skaa_interface()          # other firmware: ask per interface
+            if iface is None:
+                self.emit("skaa_pro_error", "reading the setting: " + self._why(st))
+                return None
+            st, data = await self.rpc_any("GetTeamUpParams", b"\x08" + varint(iface),
+                                          service="TeamUpService")
+            if st != 0:
+                self.emit("skaa_pro_error", "reading the setting: " + self._why(st))
+                return None
         skaa = parse_fields(data).get(1, b"")
         on = bool(parse_fields(skaa).get(1, 0)) if isinstance(skaa, bytes) else False
         self.emit("skaa_pro", on)
         return on
 
     async def set_skaa_pro(self, on):
-        iface = await self.skaa_interface()
-        if iface is None:
-            raise IOError("this speaker has no SKAA TeamUp")
         sub = b"\x08\x01" if on else b""
-        payload = b"\x0a" + varint(len(sub)) + sub + b"\x18" + varint(iface)
+        payload = b"\x0a" + varint(len(sub)) + sub              # {skaa: {skaa_pro}}, like the app
         st, _ = await self.rpc_any("ConfigureTeamUpParams", payload, service="TeamUpService")
         if st != 0:
-            raise IOError(f"speaker refused ({STATUS.get(st, st)})")
+            iface = await self.skaa_interface()
+            if iface is None:
+                raise IOError(f"speaker refused ({STATUS.get(st, st)})")
+            st, _ = await self.rpc_any("ConfigureTeamUpParams", payload + b"\x18" + varint(iface),
+                                       service="TeamUpService")
+            if st != 0:
+                raise IOError(f"speaker refused ({STATUS.get(st, st)})")
         await self.read_skaa_pro()
 
     async def read_skaa_id(self):
@@ -721,7 +764,11 @@ LEGACY = {   # key: (service, characteristic)
     "status":      (_SND_SVC, "8d36814f-3741-4cb5-a018-ef4a2d8e24f1"),
     "skaa_mode":   (_SKAA_SVC, "37bffa18-7f5a-4c8d-8a2d-362866cedfad"),  # text: solo/host/join
     "skaa_ccd":    (_SKAA_SVC, "64215c77-5e08-4d7e-a082-b99d8e6fe809"),  # 8 bytes: SKAA id of host
+    # serial-style text commands ("gu2" = get user settings) over the identifying service
+    "uart_tx":     (LEGACY_ID_SERVICE, "49535343-8841-43f4-a8d4-ecbe34729bb3"),
+    "uart_rx":     (LEGACY_ID_SERVICE, "49535343-1e4d-4bd9-ba61-23c647249616"),
 }
+LEGACY_READ_COMMANDS = {"gu2", "gus"}     # only questions; nothing that changes the speaker
 LEGACY_NOTIFY = ("volume", "eq", "stereo_role", "skaa_mode", "skaa_ccd")
 SKAA_TEXT = {b"solo": SOLO, b"host": HOST, b"join": JOIN}
 SKAA_WORD = {SOLO: b"solo", HOST: b"host", JOIN: b"join"}
@@ -768,6 +815,7 @@ class LegacySpeaker(Speaker):
         self.alive = False
         self.poll = set()           # keys whose notifications could not be switched on
         self._tokens = []
+        self.services = []
 
     @property
     def connected(self):
@@ -827,6 +875,7 @@ class LegacySpeaker(Speaker):
                 self._on_raw(key, data)
         for key in LEGACY_NOTIFY:
             await self._subscribe(key)
+        await self.read_extras()
         self.task = self.loop.create_task(self._sender())
         self.status(f"{self.name}: connected.")
         return True
@@ -842,6 +891,10 @@ class LegacySpeaker(Speaker):
             if res.status == 0 and len(res.services):
                 services = {str(sv.uuid).lower(): sv for sv in res.services}
                 break
+        # Remember every service object: Windows keeps the Bluetooth link open until all of them
+        # are closed, so the phone can't see the speaker while one is still alive.
+        self._close_services()
+        self.services = list(services.values())
         for su in {svc for svc, _c in LEGACY.values()}:
             sv = services.get(su)
             if sv is None:
@@ -968,7 +1021,41 @@ class LegacySpeaker(Speaker):
             await self.disconnect()
         self.loop.create_task(later())
 
+    def _close_services(self):
+        for sv in getattr(self, "services", []):
+            try:
+                sv.close()
+            except Exception:
+                pass
+        self.services = []
+
+    async def _release(self):
+        """Hand the speaker back properly: notifications off, no auto-reconnect."""
+        try:
+            from winrt.windows.devices.bluetooth.genericattributeprofile import (
+                GattClientCharacteristicConfigurationDescriptorValue as CCCD)
+        except ImportError:
+            return
+        try:
+            if self.session is not None:
+                self.session.maintain_connection = False
+        except Exception:
+            pass
+        for key in LEGACY_NOTIFY:
+            if key in self.poll:
+                continue
+            try:
+                await asyncio.wait_for(self._char(key)
+                    .write_client_characteristic_configuration_descriptor_async(CCCD.NONE), 2)
+            except Exception:
+                pass
+
     def _close(self):
+        try:
+            if self.session is not None:
+                self.session.maintain_connection = False
+        except Exception:
+            pass
         for key, token in self._tokens:
             try:
                 if key == "conn":
@@ -978,6 +1065,8 @@ class LegacySpeaker(Speaker):
             except Exception:
                 pass
         self._tokens = []
+        self.chars = {}
+        self._close_services()
         for obj in (self.session, self.dev):
             try:
                 if obj is not None:
@@ -985,12 +1074,17 @@ class LegacySpeaker(Speaker):
             except Exception:
                 pass
         self.session = self.dev = None
+        import gc
+        gc.collect()          # drop the last Python references to WinRT objects right away
 
     async def disconnect(self):
+        was = self.alive
         self.alive = False
         if self.task:
             self.task.cancel()
             self.task = None
+        if was:
+            await self._release()
         self._close()
         self.emit("disconnected")
 
@@ -1010,6 +1104,124 @@ class LegacySpeaker(Speaker):
         elif key == "skaa_ccd":
             self.current_host = norm_skaa(bytes(data))
             self.emit("current_host", self.current_host)
+
+    async def serial_get(self, command, quiet_time=1.2, timeout=6.0):
+        """Send a read-only serial command and collect what the speaker sends back."""
+        from winrt.windows.devices.bluetooth.genericattributeprofile import (
+            GattClientCharacteristicConfigurationDescriptorValue as CCCD)
+        if command not in LEGACY_READ_COMMANDS:
+            raise PermissionError(f"only {sorted(LEGACY_READ_COMMANDS)} are allowed")
+        rx = self._char("uart_rx")
+        packets = []
+        last = [self.loop.time()]
+
+        def got(_sender, args):
+            data = winrt_bytes(args.characteristic_value)
+            self.loop.call_soon_threadsafe(lambda: (packets.append(data),
+                                                    last.__setitem__(0, self.loop.time())))
+        token = rx.add_value_changed(got)
+        try:
+            st = await rx.write_client_characteristic_configuration_descriptor_async(CCCD.NOTIFY)
+            await self.write("uart_tx", command.encode())
+            start = self.loop.time()
+            while self.loop.time() - start < timeout:
+                await asyncio.sleep(0.1)
+                if packets and self.loop.time() - last[0] > quiet_time:
+                    break
+        finally:
+            try:
+                rx.remove_value_changed(token)
+            except Exception:
+                pass
+        raw = b"".join(packets)
+        return {"cccd_status": int(st), "packets": [p.hex(" ") for p in packets],
+                "joined_hex": raw.hex(" "), "length": len(raw)}
+
+    async def _serial_exchange(self, chunks, quiet_time=1.0, timeout=8.0):
+        """Write chunks to the serial channel one by one, waiting for an answer after each
+        chunk that is marked with wait=True. Returns the answers."""
+        from winrt.windows.devices.bluetooth.genericattributeprofile import (
+            GattClientCharacteristicConfigurationDescriptorValue as CCCD)
+        rx = self._char("uart_rx")
+        packets = []
+        last = [self.loop.time()]
+
+        def got(_sender, args):
+            data = winrt_bytes(args.characteristic_value)
+            self.loop.call_soon_threadsafe(lambda: (packets.append(data),
+                                                    last.__setitem__(0, self.loop.time())))
+        token = rx.add_value_changed(got)
+        answers = []
+        try:
+            await rx.write_client_characteristic_configuration_descriptor_async(CCCD.NOTIFY)
+            for data, wait in chunks:
+                packets.clear()                     # clear BEFORE writing: answers come back fast
+                await self.write("uart_tx", data)
+                if not wait:
+                    continue
+                start = self.loop.time()
+                while self.loop.time() - start < timeout:
+                    await asyncio.sleep(0.05)
+                    if packets and self.loop.time() - last[0] > quiet_time:
+                        break
+                answers.append(b"".join(packets))
+        finally:
+            try:
+                rx.remove_value_changed(token)
+            except Exception:
+                pass
+        return answers
+
+    async def read_settings(self):
+        """LegacySpeakerSettings via 'gu2' (firmware 2.x): 01 + 4-byte length + protobuf."""
+        (answer,) = await self._serial_exchange([(b"gu2", True)], quiet_time=0.8)
+        if len(answer) < 5 or answer[0] != 1:
+            raise IOError(f"unexpected answer {answer[:8].hex(' ')}")
+        size = int.from_bytes(answer[1:5], "big")
+        body = answer[5:5 + size]
+        if len(body) != size:
+            raise IOError(f"settings cut off ({len(body)}/{size} bytes)")
+        self.settings_raw = body
+        f = parse_fields(body)
+        self.emit("bt_autoconnect", bool(f.get(1, 0)))
+        self.emit("skaa_pro", bool(f.get(14, 0)))
+        return body
+
+    async def _write_settings(self, body: bytes):
+        """'uus': command + 4-byte big-endian length, wait for OK, then the block in 20-byte parts."""
+        head = b"uus" + len(body).to_bytes(4, "big")
+        parts = [body[i:i + 20] for i in range(0, len(body), 20)]
+        chunks = [(head, True)] + [(p, i == len(parts) - 1) for i, p in enumerate(parts)]
+        answers = await self._serial_exchange(chunks, quiet_time=0.8)
+        first = answers[0] if answers else b""
+        if not first or first[0] != 1:
+            raise IOError(f"speaker did not accept the update (answer {first[:8].hex(' ') or 'none'})")
+        return answers
+
+    async def _change_setting(self, field, value):
+        body = await self.read_settings()                 # always start from the speaker's own bytes
+        new = with_bool_field(body, field, value)
+        if new == body:
+            return
+        await self._write_settings(new)
+        await asyncio.sleep(0.5)
+        check = await self.read_settings()                # read back to confirm
+        if bool(parse_fields(check).get(field, 0)) != bool(value):
+            raise IOError("speaker kept the old value")
+
+    async def read_extras(self):
+        try:
+            await asyncio.wait_for(self.read_settings(), 15)
+        except Exception as e:
+            why = f"{type(e).__name__}: {e}"
+            self.emit("bt_autoconnect_error", why)
+            self.emit("skaa_pro_error", why)
+
+    async def set_bt_autoconnect(self, on):
+        await self._change_setting(1, on)                 # LegacySpeakerSettings.bluetoothAutoconnect
+
+    async def set_skaa_pro(self, on):
+        await self._change_setting(14, on)                # LegacySpeakerSettings.skaaProMode
 
     async def read_current_host(self):
         data = await self.read("skaa_ccd")
@@ -1245,7 +1457,7 @@ class BleManager:
     def refresh_extras(self, address):
         async def go():
             sp = self._sp(address)
-            if sp and not sp.legacy:
+            if sp:
                 await sp.read_extras()
         self.submit(go())
 
@@ -1259,7 +1471,7 @@ class BleManager:
     def _call(self, address, method, arg, done_text):
         async def go():
             sp = self._sp(address)
-            if not sp or sp.legacy:
+            if not sp:
                 return
             try:
                 await getattr(sp, method)(arg)
@@ -1996,7 +2208,7 @@ class DeviceSheet(Sheet):
             row = self.section("TeamUp")
             mode = TEAMUP.get(vals.get("teamup_mode", SOLO), "Solo")
             self.place(row, 0, SettingTile(row, "TeamUp mode", mode, "teamup", self.teamup, bg=BG))
-            if not s.get("legacy"):
+            if True:
                 pro = s.get("skaa_pro")
                 value = ("On" if pro else "Off") if pro is not None else \
                     ("Can't read · tap" if s.get("skaa_pro_error") else "Reading…")
@@ -2012,7 +2224,7 @@ class DeviceSheet(Sheet):
 
         row = self.section("Connecting")
         col = 0
-        if not s.get("legacy"):
+        if True:
             on = s.get("bt_autoconnect")
             value = ("On" if on else "Off") if on is not None else \
                 ("Can't read · tap" if s.get("bt_autoconnect_error") else "Reading…")
@@ -2028,7 +2240,7 @@ class DeviceSheet(Sheet):
         if errors:
             ctk.CTkLabel(self.body, text="\n".join(errors), wraplength=470, justify="left",
                          text_color="#ff6b81", font=F("text", 12)).pack(anchor="w", padx=14, pady=(8, 0))
-        if not s.get("legacy"):
+        if True:
             ctk.CTkLabel(self.body, text="Autoconnect: the speaker reconnects to the last phone or "
                                          "laptop for music. App auto-connect: SpeakerDeck connects "
                                          "to the speaker when it starts.", wraplength=470, justify="left",
@@ -2308,6 +2520,42 @@ class ControlServer:
             threading.Thread(target=self.httpd.shutdown, daemon=True).start()
             self.httpd = None
 
+    def poll_mailbox(self):
+        """Pick up request-*.json files from the mailbox folder (only while Claude control is on)."""
+        try:
+            MAILBOX.mkdir(exist_ok=True)
+            requests = sorted(MAILBOX.glob("request-*.json"))
+        except OSError:
+            return
+        for req in requests:
+            rid = req.stem[len("request-"):]
+            try:
+                body = json.loads(req.read_text(encoding="utf-8"))
+                req.unlink()
+            except Exception as e:
+                try:
+                    req.unlink()
+                except OSError:
+                    pass
+                self._answer(rid, {"error": f"bad request file: {e}"})
+                continue
+            done = threading.Event()
+            box = {}
+            self.calls.put((body.get("tool"), body.get("args") or {}, box, done))
+
+            def wait(rid=rid, box=box, done=done):
+                if not done.wait(90):
+                    box = {"error": "SpeakerDeck did not answer in time"}
+                self._answer(rid, box)
+            threading.Thread(target=wait, daemon=True).start()
+
+    @staticmethod
+    def _answer(rid, box):
+        out = MAILBOX / f"response-{rid}.json"
+        tmp = out.with_suffix(".tmp")
+        tmp.write_text(json.dumps(box, default=str, indent=1), encoding="utf-8")
+        tmp.replace(out)
+
     def pump(self):
         """Called from the Tk loop: run waiting calls (long BLE work goes to a worker thread)."""
         try:
@@ -2362,6 +2610,7 @@ class App(ctk.CTk):
         self._sig = None
         self._tile_keys = None
         self.log = []                          # last messages, for Claude diagnostics
+        self._last_logged = {}
         self.control = ControlServer(self)
         self.presets = load_presets()
         self.collapsed = set()
@@ -2381,6 +2630,12 @@ class App(ctk.CTk):
         self.after(400, self.start_scan)
         if self.settings.get("claude"):
             self.after(600, self.control.start)
+        try:
+            self._app_mtime = APP_FILE.stat().st_mtime
+        except OSError:
+            self._app_mtime = None
+        self.after(2000, self._watch_self)
+        self.after(1500, self._reconnect_after_restart)
         self.protocol("WM_DELETE_WINDOW", self._on_close)
 
     # ------------------------------------------------------------ layout
@@ -2764,6 +3019,13 @@ class App(ctk.CTk):
         sw.pack(side="left")
         if self.settings.get("claude"):
             sw.select()
+        sw2 = ctk.CTkSwitch(card, text="Restart automatically when speakerdeck.py is updated",
+                            text_color=TEXT, font=F("text", 13), progress_color=RED,
+                            button_color=TEXT, button_hover_color=MUTED)
+        sw2.configure(command=lambda w=sw2: self._set_setting("auto_restart", bool(w.get())))
+        sw2.pack(anchor="w", padx=22, pady=(0, 8))
+        if self.settings.get("auto_restart", True):
+            sw2.select()
         row = ctk.CTkFrame(card, fg_color="transparent")
         row.pack(fill="x", padx=22, pady=(4, 18))
         ctk.CTkButton(row, text="Add to Claude desktop app", height=36, corner_radius=12,
@@ -2784,6 +3046,67 @@ class App(ctk.CTk):
                      justify="left", text_color=MUTED, font=F("text", 13)
                      ).pack(anchor="w", padx=22, pady=(0, 18))
 
+    # ------------------------------------------------------------ automatic restart
+    def _watch_self(self):
+        """When a new speakerdeck.py is saved, check it and restart into it."""
+        try:
+            mtime = APP_FILE.stat().st_mtime
+        except OSError:
+            mtime = self._app_mtime
+        if self._app_mtime is not None and mtime != self._app_mtime \
+                and self.settings.get("auto_restart", True):
+            self._app_mtime = mtime
+            self.after(1200, self.restart_app)        # let the file finish writing
+        self.after(2000, self._watch_self)
+
+    def restart_app(self, reason="new version"):
+        import py_compile
+        import subprocess
+        try:
+            py_compile.compile(str(APP_FILE), doraise=True)
+        except py_compile.PyCompileError as e:
+            self.toast(f"New version has an error, not restarting: {str(e)[-160:]}")
+            return f"not restarted: {e}"
+        connected = {a: s.get("name") or a for a, s in self.spk.items() if s.get("connected")}
+        save_json(RESTART_FILE, {"reconnect": connected, "page": self.page, "time": time.time(),
+                                 "legacy": [a for a in connected if a in self.ble.legacy]})
+        self.toast(f"Restarting SpeakerDeck ({reason})…")
+        exe = Path(sys.executable)
+        pyw = exe.with_name("pythonw.exe")
+        cmd = [str(pyw if pyw.exists() else exe), str(APP_FILE)]
+        flags = getattr(subprocess, "DETACHED_PROCESS", 0) | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+
+        def go():
+            self.control.stop()
+            self.ble.disconnect_all()
+            self.after(1500, launch)
+
+        def launch():
+            try:
+                subprocess.Popen(cmd, cwd=str(APP_FILE.parent), creationflags=flags, close_fds=True)
+            except Exception as e:
+                self.toast(f"Could not restart: {e}")
+                return
+            self.destroy()
+        self.after(100, go)
+        return "restarting"
+
+    def _reconnect_after_restart(self):
+        info = load_json(RESTART_FILE, {})
+        if not info or time.time() - info.get("time", 0) > 120:
+            return
+        try:
+            RESTART_FILE.unlink()
+        except OSError:
+            pass
+        self.toast("SpeakerDeck restarted with the new version.")
+        for addr in info.get("legacy", []):
+            self.ble.legacy.add(addr)          # connect the older speaker the right way at once
+        for addr, name in info.get("reconnect", {}).items():
+            self.connect(addr, name)
+        if info.get("page") in ("devices", "settings"):
+            self.show_page(info["page"])
+
     # ------------------------------------------------------------ Claude
     def set_claude(self, on):
         self.settings["claude"] = bool(on)
@@ -2797,28 +3120,78 @@ class App(ctk.CTk):
             self.toast("Claude control is off.")
         self.render_profile()
 
+    @staticmethod
+    def _claude_config_paths():
+        """Claude desktop keeps its config in AppData\\Roaming\\Claude, or inside its package
+        folder when it was installed from the Microsoft Store."""
+        local = Path(os.environ.get("LOCALAPPDATA", Path.home()))
+        paths = [Path(os.environ.get("APPDATA", Path.home())) / "Claude" / "claude_desktop_config.json",
+                 local / "Claude" / "claude_desktop_config.json"]      # newer Claude desktop
+        for pkg in (local / "Packages").glob("*Claude*"):
+            paths.append(pkg / "LocalCache" / "Roaming" / "Claude" / "claude_desktop_config.json")
+        found = [p for p in paths if p.parent.exists()]
+        return found or paths[:1]
+
     def install_claude_bridge(self):
-        """Add the SpeakerDeck bridge to Claude desktop's config (a backup is made first)."""
-        cfg = Path(os.environ.get("APPDATA", Path.home())) / "Claude" / "claude_desktop_config.json"
-        try:
-            data = json.loads(cfg.read_text(encoding="utf-8")) if cfg.exists() else {}
-            if cfg.exists():
-                cfg.with_name(cfg.name + ".backup").write_text(cfg.read_text(encoding="utf-8"),
-                                                               encoding="utf-8")
-            data.setdefault("mcpServers", {})["speakerdeck"] = {
-                "command": sys.executable.replace("pythonw.exe", "python.exe"),
-                "args": [str(BRIDGE_FILE)],
-            }
-            cfg.parent.mkdir(parents=True, exist_ok=True)
-            cfg.write_text(json.dumps(data, indent=2), encoding="utf-8")
-        except Exception as e:
-            self.toast(f"Could not update Claude's settings: {e}")
-            return
+        """Register the bridge in Claude desktop (backup first), install 'mcp', show what's next."""
+        sheet = Sheet(self, "Connect Claude", height=540)
+        msg = ctk.CTkLabel(sheet, text="Working…", justify="left", wraplength=380,
+                           text_color=TEXT, font=F("text", 14))
+        msg.pack(anchor="w", padx=24, pady=(0, 10))
+        lines = []
         if not BRIDGE_FILE.exists():
-            self.toast(f"Added, but {BRIDGE_FILE.name} is missing next to speakerdeck.py.")
+            msg.configure(text=f"{BRIDGE_FILE.name} is missing. Put it next to speakerdeck.py "
+                               "and try again.")
             return
-        self.toast("Added to Claude. Install the bridge library once with "
-                   "'python -m pip install mcp', then restart the Claude desktop app.")
+        entry = {"command": sys.executable.replace("pythonw.exe", "python.exe"),
+                 "args": [str(BRIDGE_FILE)]}
+        for cfg in self._claude_config_paths():
+            try:
+                data = json.loads(cfg.read_text(encoding="utf-8")) if cfg.exists() else {}
+                if cfg.exists():
+                    cfg.with_name(cfg.name + ".backup").write_text(
+                        cfg.read_text(encoding="utf-8"), encoding="utf-8")
+                data.setdefault("mcpServers", {})["speakerdeck"] = entry
+                cfg.parent.mkdir(parents=True, exist_ok=True)
+                cfg.write_text(json.dumps(data, indent=2), encoding="utf-8")
+                lines.append(f"✓ Added to Claude's settings:\n   {cfg}")
+            except Exception as e:
+                lines.append(f"✗ Could not update {cfg}: {e}")
+        lines.append("… Installing the bridge library (mcp), this can take a minute…")
+        msg.configure(text="\n\n".join(lines))
+
+        def install():
+            import subprocess
+            try:
+                r = subprocess.run([entry["command"], "-m", "pip", "install", "--user",
+                                    "--disable-pip-version-check", "mcp"],
+                                   capture_output=True, text=True, timeout=600,
+                                   creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+                ok, tail = r.returncode == 0, (r.stderr or r.stdout).strip()[-300:]
+            except Exception as e:
+                ok, tail = False, str(e)
+
+            result["done"] = (ok, tail)
+        result = {}
+
+        def check():
+            if "done" not in result:
+                self.after(400, check)
+                return
+            ok, tail = result["done"]
+            if not msg.winfo_exists():
+                return
+            lines[-1] = ("✓ Bridge library installed." if ok else
+                         f"✗ Installing 'mcp' failed. Run in a command prompt:\n"
+                         f"   python -m pip install mcp\n{tail}")
+            lines.append("Last step: fully quit the Claude desktop app (also via the icon "
+                         "next to the clock, right-click → Quit) and start it again.")
+            msg.configure(text="\n\n".join(lines))
+        threading.Thread(target=install, daemon=True).start()
+        self.after(400, check)
+        ctk.CTkButton(sheet, text="Close", height=44, corner_radius=14, fg_color=PANEL,
+                      hover_color=PANEL2, font=F("text", 15, "bold"), command=sheet.destroy
+                      ).pack(side="bottom", fill="x", padx=16, pady=18)
 
     def _addr(self, address):
         """Accept an address, '#serial' or a model name."""
@@ -2946,10 +3319,108 @@ class App(ctk.CTk):
         return self.ble.run(self.ble.read_characteristic(self._addr(address), uuid))
 
     @background
+    def claude_legacy_get(self, address, command="gu2"):
+        """Older speakers: send a read-only serial command (gu2 / gus) and return the raw answer."""
+        a = self._addr(address)
+        sp = self.ble.speakers.get(a)
+        if not sp or not sp.legacy or not sp.connected:
+            raise ValueError("needs a connected older (legacy) speaker")
+        return self.ble.run(sp.serial_get(command), timeout=20)
+
+    @background
     def claude_rpc_get(self, address, service, method, payload_hex=""):
         return self.ble.run(self.ble.rpc_get(self._addr(address), service, method, payload_hex))
 
-    def claude_screenshot(self):
+    def claude_restart(self):
+        """Restart SpeakerDeck (reconnects the connected speakers)."""
+        return self.restart_app("asked by Claude")
+
+    def claude_app_info(self):
+        import platform
+        try:
+            import bleak
+            bv = getattr(bleak, "__version__", "?")
+        except Exception:
+            bv = "?"
+        return {"app_version": APP_VERSION, "file": str(APP_FILE),
+                "file_modified": time.ctime(APP_FILE.stat().st_mtime),
+                "python": platform.python_version(), "executable": sys.executable,
+                "platform": platform.platform(), "bleak": bv,
+                "customtkinter": getattr(ctk, "__version__", "?"),
+                "control_server": bool(self.control.httpd), "settings": self.settings}
+
+    @background
+    def claude_connection_info(self, address):
+        a = self._addr(address)
+        sp = self.ble.speakers.get(a)
+        if not sp:
+            raise ValueError("speaker not known")
+        info = {"connected": sp.connected, "legacy": sp.legacy, "name": sp.name,
+                "way_that_worked": str(self.ble.ways.get(a)), "in_scan_as_legacy": a in self.ble.legacy}
+        if sp.legacy:
+            info.update(polled=sorted(sp.poll), characteristics=len(sp.chars),
+                        services_open=len(getattr(sp, "services", [])))
+        elif sp.client:
+            info.update(mtu=getattr(sp.client, "mtu_size", None), eq_mode=sp.eq_mode,
+                        skaa_interface=getattr(sp, "_skaa_if", None))
+        return info
+
+    @background
+    def claude_read_all(self, address):
+        """Read every readable characteristic of a speaker in one go."""
+        a = self._addr(address)
+        out = {}
+        for ch in self.ble.run(self.ble.list_characteristics(a)):
+            props = ch["props"]
+            readable = ("read" in props) if isinstance(props, list) else bool(int(props) & 2)
+            if not readable or ch["uuid"].lower() == RPC_RX:
+                continue
+            try:
+                out[ch["uuid"]] = self.ble.run(self.ble.read_characteristic(a, ch["uuid"]), 10)
+            except Exception as e:
+                out[ch["uuid"]] = {"error": f"{type(e).__name__}: {e}"}
+        return out
+
+    @background
+    def claude_rpc_survey(self, address):
+        """Ask a newer speaker every known read-only RPC question and report what it supports."""
+        a = self._addr(address)
+        questions = [
+            ("AudioControlService", "GetEqMode", ""), ("AudioControlService", "GetEqBands", ""),
+            ("DeviceInformationService", "GetProductModel", ""),
+            ("DeviceInformationService", "GetFirmwareVersion", ""),
+            ("DeviceInformationService", "GetHardwareRevision", ""),
+            ("DeviceInformationService", "GetSerialNumber", ""),
+            ("DeviceInformationService", "GetBTMacAddress", "0802"),
+            ("DeviceInformationService", "GetSkaaId", ""),
+            ("BluetoothConfigService", "GetBluetoothAutoconnectStatus", ""),
+            ("TeamUpService", "GetTeamUpMode", ""), ("TeamUpService", "GetTeamUpParams", ""),
+            ("TeamUpService", "ListTeamUpInterfaces", ""),
+            ("SystemService", "GetSystemState", ""), ("SystemService", "GetPowerState", ""),
+        ]
+        out = {}
+        for service, method, payload in questions:
+            try:
+                r = self.ble.run(self.ble.rpc_get(a, service, method, payload), 15)
+                out[f"{service}.{method}"] = {"status": r["status_name"], "payload": r["payload_hex"]}
+            except Exception as e:
+                out[f"{service}.{method}"] = {"error": f"{type(e).__name__}: {e}"}
+        return out
+
+    @background
+    def claude_watch(self, address=None, seconds=10):
+        """Record everything a speaker reports for some seconds (change things meanwhile)."""
+        seconds = max(1, min(60, float(seconds)))
+        a = self._addr(address) if address else None
+        start = len(self.log)
+        time.sleep(seconds)
+        lines = self.log[start:] if len(self.log) >= start else self.log[-200:]
+        if a is None:
+            return lines
+        name = self.spk.get(a, {}).get("name") or a
+        return [l for l in lines if a in l or name in l]
+
+    def claude_screenshot(self, to_file=False):
         try:
             from PIL import ImageGrab
         except ImportError:
@@ -2958,9 +3429,18 @@ class App(ctk.CTk):
         import io
         x, y = self.winfo_rootx(), self.winfo_rooty()
         img = ImageGrab.grab((x, y, x + self.winfo_width(), y + self.winfo_height()))
+        if to_file:
+            MAILBOX.mkdir(exist_ok=True)
+            path = MAILBOX / f"screenshot-{time.strftime('%H%M%S')}.png"
+            img.save(path, "PNG")
+            return {"file": str(path)}
         buf = io.BytesIO()
         img.save(buf, "PNG")
         return {"png_base64": base64.b64encode(buf.getvalue()).decode()}
+
+    def _set_setting(self, key, value):
+        self.settings[key] = value
+        save_json(SETTINGS_FILE, self.settings)
 
     def set_autoconnect(self, addr, on):
         auto = [a for a in self.settings.get("auto", []) if a != addr]
@@ -3177,16 +3657,32 @@ class App(ctk.CTk):
 
     # ------------------------------------------------------------ events from BLE
     def _poll_events(self):
-        try:
-            while True:
+        while True:
+            try:
                 kind, data = self.ble.events.get_nowait()
-                if kind not in ("status", "value"):
-                    self.log.append(f"{time.strftime('%H:%M:%S')}  event {kind} {data}")
+            except queue.Empty:
+                break
+            try:
+                if kind != "status":
+                    first = data[0] if data and isinstance(data[0], str) else None
+                    key = repr((kind, first, data[1] if kind == "value" else None))
+                    val = repr(data)
+                    if self._last_logged.get(key) != val:      # only log real changes
+                        self._last_logged[key] = val
+                        self.log.append(f"{time.strftime('%H:%M:%S')}  event {kind} {data}")
                 getattr(self, f"ev_{kind}")(*data)
-        except queue.Empty:
-            pass
-        self.control.pump()
-        self.after(50, self._poll_events)
+            except Exception as e:                           # one bad event must not stop the rest
+                self.log.append(f"{time.strftime('%H:%M:%S')}  ERROR handling {kind}: "
+                                f"{type(e).__name__}: {e}")
+        try:
+            self.control.pump()
+            self._mail_tick = getattr(self, "_mail_tick", 0) + 1
+            if self.settings.get("claude") and self._mail_tick % 10 == 0:     # every ~0.5 s
+                self.control.poll_mailbox()
+        except Exception as e:
+            self.log.append(f"{time.strftime('%H:%M:%S')}  ERROR in control: {e}")
+        finally:
+            self.after(50, self._poll_events)
 
     def ev_status(self, text):
         self.toast(text)

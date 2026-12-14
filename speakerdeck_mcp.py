@@ -177,5 +177,53 @@ def speakerdeck_rpc_get(speaker: str, service: str, method: str, payload_hex: st
                 payload_hex=payload_hex)
 
 
+@mcp.tool()
+def speakerdeck_app_info() -> dict:
+    """SpeakerDeck version, Python/bleak versions, settings and whether control is on."""
+    return call("app_info")
+
+
+@mcp.tool()
+def speakerdeck_connection_info(speaker: str) -> dict:
+    """How a speaker is connected (legacy or not, MTU, polled values, way of connecting)."""
+    return call("connection_info", address=speaker)
+
+
+@mcp.tool()
+def speakerdeck_read_all(speaker: str) -> dict:
+    """Diagnostics: read every readable characteristic of a speaker at once."""
+    return call("read_all", address=speaker)
+
+
+@mcp.tool()
+def speakerdeck_rpc_survey(speaker: str) -> dict:
+    """Diagnostics: ask a newer speaker every known read-only RPC question."""
+    return call("rpc_survey", address=speaker)
+
+
+@mcp.tool()
+def speakerdeck_watch(seconds: float = 10, speaker: str = "") -> list:
+    """Record what speakers report for some seconds (change something meanwhile)."""
+    return call("watch", address=speaker or None, seconds=seconds)
+
+
+@mcp.tool()
+def speakerdeck_legacy_get(speaker: str, command: str = "gu2") -> dict:
+    """Older speakers: send a read-only serial command ('gu2' or 'gus') and get the raw answer."""
+    return call("legacy_get", address=speaker, command=command)
+
+
+@mcp.tool()
+def speakerdeck_restart() -> str:
+    """Restart SpeakerDeck; connected speakers are reconnected."""
+    return call("restart")
+
+
+@mcp.tool()
+def speakerdeck_call(tool: str, args: dict | None = None):
+    """Advanced: call any SpeakerDeck command by name (for commands newer than this bridge)."""
+    return call(tool, **(args or {}))
+
+
 if __name__ == "__main__":
     mcp.run()
